@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Narrowly scoped to Yuki Downloader's public Downloads subfolder (API 26-28 FileProvider sharing). -->
+    <external-path
+        name="yuki_downloads"
+        path="Download/Yuki Downloader/" />
+</paths>

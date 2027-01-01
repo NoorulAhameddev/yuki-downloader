@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
@@ -44,6 +45,7 @@ import com.yuki.downloader.ui.screens.QueueScreen
 import com.yuki.downloader.ui.screens.SettingsSheet
 import com.yuki.downloader.ui.theme.YukiColors
 import com.yuki.downloader.ui.theme.YukiTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: YukiViewModel by viewModels()
@@ -52,10 +54,15 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         requestNotificationPermissionIfNeeded()
+        requestStoragePermissionIfNeeded()
         handleShareIntent(intent)
 
         setContent {
@@ -76,6 +83,7 @@ class MainActivity : ComponentActivity() {
                 var currentTab by remember { mutableIntStateOf(0) }
                 var showSettings by remember { mutableStateOf(false) }
                 val snackbarHostState = remember { SnackbarHostState() }
+                val coroutineScope = rememberCoroutineScope()
 
                 LaunchedEffect(Unit) {
                     viewModel.events.collect { msg ->
@@ -162,7 +170,10 @@ class MainActivity : ComponentActivity() {
                                 downloads = downloads,
                                 onCancelOrDelete = viewModel::cancelOrDelete,
                                 onRetry = viewModel::retry,
-                                onClearFinished = viewModel::clearFinished
+                                onClearFinished = viewModel::clearFinished,
+                                onMessage = { msg ->
+                                    coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                                }
                             )
                         }
                     }
@@ -189,8 +200,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/plain") == true) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
             viewModel.handleIncomingText(sharedText, autoProbe = true)
         }
     }
@@ -203,6 +215,18 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun requestStoragePermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
     }

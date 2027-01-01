@@ -1,5 +1,7 @@
 package com.yuki.downloader.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -51,6 +53,7 @@ import coil.compose.AsyncImage
 import com.yuki.downloader.data.DownloadEntity
 import com.yuki.downloader.data.DownloadStatus
 import com.yuki.downloader.engine.FormatParser
+import com.yuki.downloader.engine.MediaStoreExporter
 import com.yuki.downloader.ui.theme.YukiColors
 
 @Composable
@@ -58,7 +61,8 @@ fun QueueScreen(
     downloads: List<DownloadEntity>,
     onCancelOrDelete: (DownloadEntity) -> Unit,
     onRetry: (DownloadEntity) -> Unit,
-    onClearFinished: () -> Unit
+    onClearFinished: () -> Unit,
+    onMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val hasFinished = downloads.any {
@@ -116,8 +120,8 @@ fun QueueScreen(
                 items(downloads, key = { it.id }) { item ->
                     DownloadItemCard(
                         item = item,
-                        onOpen = { openMediaUri(context, item) },
-                        onShare = { shareMediaUri(context, item) },
+                        onOpen = { openMediaUri(context, item, onMessage) },
+                        onShare = { shareMediaUri(context, item, onMessage) },
                         onRetry = { onRetry(item) },
                         onCancelOrDelete = { onCancelOrDelete(item) }
                     )
@@ -299,23 +303,56 @@ private fun DownloadItemCard(
     }
 }
 
-private fun openMediaUri(context: Context, item: DownloadEntity) {
-    val uriStr = item.outputUri ?: return
+private fun openMediaUri(
+    context: Context,
+    item: DownloadEntity,
+    onMessage: (String) -> Unit
+) {
+    val uriStr = item.outputUri
+    if (!MediaStoreExporter.isUriAccessible(context, uriStr)) {
+        onMessage("This file is no longer accessible. It may have been moved or deleted.")
+        return
+    }
     val uri = Uri.parse(uriStr)
     val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, item.mimeType ?: "*/*")
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, "Open with")) }
+    try {
+        context.startActivity(Intent.createChooser(intent, "Open with"))
+    } catch (_: ActivityNotFoundException) {
+        onMessage("No app found to open this file.")
+    } catch (_: SecurityException) {
+        onMessage("Permission denied while opening this file.")
+    } catch (_: Exception) {
+        onMessage("Unable to open this file.")
+    }
 }
 
-private fun shareMediaUri(context: Context, item: DownloadEntity) {
-    val uriStr = item.outputUri ?: return
+private fun shareMediaUri(
+    context: Context,
+    item: DownloadEntity,
+    onMessage: (String) -> Unit
+) {
+    val uriStr = item.outputUri
+    if (!MediaStoreExporter.isUriAccessible(context, uriStr)) {
+        onMessage("This file is no longer accessible. It may have been moved or deleted.")
+        return
+    }
     val uri = Uri.parse(uriStr)
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = item.mimeType ?: "*/*"
         putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(item.title, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, "Share ${item.title}")) }
+    try {
+        context.startActivity(Intent.createChooser(intent, "Share ${item.title}"))
+    } catch (_: ActivityNotFoundException) {
+        onMessage("No app found to share this file.")
+    } catch (_: SecurityException) {
+        onMessage("Permission denied while sharing this file.")
+    } catch (_: Exception) {
+        onMessage("Unable to share this file.")
+    }
 }
