@@ -200,7 +200,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/plain") == true) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/plain", ignoreCase = true) == true) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
                 ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
             viewModel.handleIncomingText(sharedText, autoProbe = true)

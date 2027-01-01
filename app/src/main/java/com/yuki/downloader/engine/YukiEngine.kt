@@ -203,7 +203,7 @@ object YukiEngine {
                     onProgress(progress.coerceIn(0f, 100f), etaInSeconds, line ?: "")
                 }
 
-                resolveOutputFile(outputPathFile, item.format)
+                resolveOutputFile(outputPathFile, item.format, workDir)
             } finally {
                 if (outputPathFile.exists() && !outputPathFile.delete()) {
                     Log.w(TAG, "Unable to remove output sentinel file for process $processId")
@@ -234,7 +234,8 @@ object YukiEngine {
         outputPathFile: File
     ): List<Pair<String, String?>> {
         val safeTitle = FormatParser.sanitizeFileName(item.title)
-        val outputTemplate = File(workDir, "$safeTitle.%(ext)s").absolutePath
+        val escapedTitle = safeTitle.replace("%", "%%")
+        val outputTemplate = File(workDir, "$escapedTitle.%(ext)s").absolutePath
         val args = mutableListOf<Pair<String, String?>>()
 
         args += "-o" to outputTemplate
@@ -286,7 +287,11 @@ object YukiEngine {
         return args
     }
 
-    fun resolveOutputFile(outputPathFile: File, expectedFormat: DownloadFormat): File {
+    fun resolveOutputFile(
+        outputPathFile: File,
+        expectedFormat: DownloadFormat,
+        workDir: File? = null
+    ): File {
         if (!outputPathFile.exists() || !outputPathFile.isFile) {
             throw IllegalStateException("Download finished but yt-dlp did not report an output file path.")
         }
@@ -300,6 +305,21 @@ object YukiEngine {
             throw IllegalStateException(
                 "Download finished but reported output file does not exist: ${outputFile.name}"
             )
+        }
+
+        if (workDir != null) {
+            val workDirCanonical = workDir.canonicalPath
+            val workDirPrefix = if (workDirCanonical.endsWith(File.separator)) {
+                workDirCanonical
+            } else {
+                "$workDirCanonical${File.separator}"
+            }
+            val outputCanonical = outputFile.canonicalPath
+            if (outputCanonical != workDirCanonical && !outputCanonical.startsWith(workDirPrefix)) {
+                throw IllegalStateException(
+                    "Download finished but reported output file is outside the download directory: ${outputFile.name}"
+                )
+            }
         }
 
         val actualExt = outputFile.extension.lowercase()

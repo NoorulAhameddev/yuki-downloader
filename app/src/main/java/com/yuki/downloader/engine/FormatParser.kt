@@ -20,6 +20,7 @@ object FormatParser {
     private val urlRegex = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
 
     private val youtubeIdRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
+    private val safeYouTubeIdFallbackRegex = Regex("""^[A-Za-z0-9_-]+$""")
     private val controlCharRegex = Regex("""[\u0000-\u001F\u007F]""")
 
     fun extractFirstUrl(rawText: String?): String? {
@@ -46,7 +47,7 @@ object FormatParser {
             }
         }
 
-        if (isYouTube && trimmedId != null) {
+        if (isYouTube && trimmedId != null && safeYouTubeIdFallbackRegex.matches(trimmedId)) {
             return "https://www.youtube.com/watch?v=$trimmedId"
         }
 

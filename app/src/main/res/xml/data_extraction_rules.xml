@@ -13,9 +13,13 @@
     <cloud-backup>
         <include domain="sharedpref" path="yuki_settings.xml" />
         <include domain="database" path="yuki_downloader.db" />
+        <include domain="database" path="yuki_downloader.db-wal" />
+        <include domain="database" path="yuki_downloader.db-shm" />
     </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="yuki_settings.xml" />
         <include domain="database" path="yuki_downloader.db" />
+        <include domain="database" path="yuki_downloader.db-wal" />
+        <include domain="database" path="yuki_downloader.db-shm" />
     </device-transfer>
 </data-extraction-rules>

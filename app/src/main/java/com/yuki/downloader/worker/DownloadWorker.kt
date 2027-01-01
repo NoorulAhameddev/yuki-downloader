@@ -34,12 +34,14 @@ import com.yuki.downloader.engine.YukiEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.net.ConnectException
@@ -316,7 +318,9 @@ class DownloadWorker(
                     Result.success()
                 }
             } catch (ce: CancellationException) {
-                val hasPending = runCatching { dao.countPending() > 0 }.getOrDefault(false)
+                val hasPending = withContext(NonCancellable) {
+                    runCatching { dao.countPending() > 0 }.getOrDefault(false)
+                }
                 if (hasPending) {
                     Result.retry()
                 } else {
@@ -490,14 +494,16 @@ class DownloadWorker(
             return DownloadOutcome.COMPLETED
         } catch (ce: CancellationException) {
             YukiEngine.cancelProcess(processId)
-            val current = dao.getById(item.id)
-            return if (current?.status == DownloadStatus.CANCELED || cancelFlag.get()) {
-                dao.markCanceledIfActive(item.id)
-                workDir.deleteRecursively()
-                DownloadOutcome.CANCELED
-            } else {
-                dao.updateStatusIfActive(item.id, DownloadStatus.QUEUED, "Paused • Will resume")
-                DownloadOutcome.PREEMPTED
+            return withContext(NonCancellable) {
+                val current = dao.getById(item.id)
+                if (current?.status == DownloadStatus.CANCELED || cancelFlag.get()) {
+                    dao.markCanceledIfActive(item.id)
+                    workDir.deleteRecursively()
+                    DownloadOutcome.CANCELED
+                } else {
+                    dao.updateStatusIfActive(item.id, DownloadStatus.QUEUED, "Paused • Will resume")
+                    DownloadOutcome.PREEMPTED
+                }
             }
         } catch (t: Throwable) {
             val current = dao.getById(item.id)
@@ -651,20 +657,7 @@ class DownloadWorker(
         }
 
         suspend fun reconcileQueue(context: Context): ReconcileResult {
-            val appContext = context.applicationContext
-            val dao = YukiDatabase.getInstance(appContext).downloadDao()
-            val workManager = WorkManager.getInstance(appContext)
-            val workInfos = runCatching {
-                workManager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME).get()
-            }.getOrElse { err ->
-                Log.w(TAG, "Unable to query WorkManager state during reconciliation", err)
-                emptyList()
-            }
-
-            val hasActiveWorker = workInfos.any {
-                it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
-            }
-            if (hasActiveWorker) {
+            if (!executionMutex.tryLock()) {
                 return ReconcileResult(
                     hasActiveWorker = true,
                     resetRunningCount = 0,
@@ -672,28 +665,62 @@ class DownloadWorker(
                     enqueued = false
                 )
             }
-
-            val resetCount = dao.resetInterruptedRunning()
-            val activeIds = dao.getActiveIds().toSet()
-            val workRoot = File(appContext.filesDir, "work")
-            var deletedCount = 0
-            for (orphan in DownloadQueueHelpers.selectOrphanWorkDirs(workRoot, activeIds)) {
-                if (orphan.deleteRecursively()) {
-                    deletedCount++
+            try {
+                if (drainCoordinator.isDraining()) {
+                    return ReconcileResult(
+                        hasActiveWorker = true,
+                        resetRunningCount = 0,
+                        deletedOrphanDirs = 0,
+                        enqueued = false
+                    )
                 }
-            }
 
-            val shouldEnqueue = dao.countPending() > 0
-            if (shouldEnqueue) {
-                enqueueQueueWorker(appContext)
-            }
+                val appContext = context.applicationContext
+                val dao = YukiDatabase.getInstance(appContext).downloadDao()
+                val workManager = WorkManager.getInstance(appContext)
+                val workInfos = runCatching {
+                    workManager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME).get()
+                }.getOrElse { err ->
+                    Log.w(TAG, "Unable to query WorkManager state during reconciliation", err)
+                    emptyList()
+                }
 
-            return ReconcileResult(
-                hasActiveWorker = false,
-                resetRunningCount = resetCount,
-                deletedOrphanDirs = deletedCount,
-                enqueued = shouldEnqueue
-            )
+                val hasActiveWorker = workInfos.any {
+                    it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
+                }
+                if (hasActiveWorker) {
+                    return ReconcileResult(
+                        hasActiveWorker = true,
+                        resetRunningCount = 0,
+                        deletedOrphanDirs = 0,
+                        enqueued = false
+                    )
+                }
+
+                val resetCount = dao.resetInterruptedRunning()
+                val activeIds = dao.getActiveIds().toSet()
+                val workRoot = File(appContext.filesDir, "work")
+                var deletedCount = 0
+                for (orphan in DownloadQueueHelpers.selectOrphanWorkDirs(workRoot, activeIds)) {
+                    if (orphan.deleteRecursively()) {
+                        deletedCount++
+                    }
+                }
+
+                val shouldEnqueue = dao.countPending() > 0
+                if (shouldEnqueue) {
+                    enqueueQueueWorker(appContext)
+                }
+
+                return ReconcileResult(
+                    hasActiveWorker = false,
+                    resetRunningCount = resetCount,
+                    deletedOrphanDirs = deletedCount,
+                    enqueued = shouldEnqueue
+                )
+            } finally {
+                executionMutex.unlock()
+            }
         }
     }
 }
@@ -711,52 +738,58 @@ class DownloadQueueManager(private val context: Context) {
         formatSelector: String,
         audioBitrateKbps: Int?
     ): Boolean {
-        if (dao.existsActiveDuplicate(url, format, formatSelector)) {
-            return false
-        }
-        dao.insert(
-            DownloadEntity(
-                url = url,
-                title = title,
-                uploader = uploader,
-                thumbnailUrl = thumbnailUrl,
-                format = format,
-                qualityLabel = qualityLabel,
-                formatSelector = formatSelector,
-                audioBitrateKbps = audioBitrateKbps
+        val inserted = enqueueMutex.withLock {
+            if (dao.existsActiveDuplicate(url, format, formatSelector)) {
+                return@withLock false
+            }
+            dao.insert(
+                DownloadEntity(
+                    url = url,
+                    title = title,
+                    uploader = uploader,
+                    thumbnailUrl = thumbnailUrl,
+                    format = format,
+                    qualityLabel = qualityLabel,
+                    formatSelector = formatSelector,
+                    audioBitrateKbps = audioBitrateKbps
+                )
             )
-        )
-        DownloadWorker.enqueueQueueWorker(context)
-        return true
+            true
+        }
+        if (inserted) {
+            DownloadWorker.enqueueQueueWorker(context)
+        }
+        return inserted
     }
 
     suspend fun enqueueBatch(items: List<DownloadEntity>): Int {
         if (items.isEmpty()) return 0
-        val seenKeys = mutableSetOf<Triple<String, DownloadFormat, String>>()
-        val uniqueItems = items.filter { item ->
-            val key = Triple(item.url, item.format, item.formatSelector)
-            seenKeys.add(key) && !dao.existsActiveDuplicate(item.url, item.format, item.formatSelector)
+        val insertedCount = enqueueMutex.withLock {
+            val seenKeys = mutableSetOf<Triple<String, DownloadFormat, String>>()
+            val uniqueItems = items.filter { item ->
+                val key = Triple(item.url, item.format, item.formatSelector)
+                seenKeys.add(key) && !dao.existsActiveDuplicate(item.url, item.format, item.formatSelector)
+            }
+            if (uniqueItems.isEmpty()) {
+                return@withLock 0
+            }
+            dao.insertAll(uniqueItems)
+            uniqueItems.size
         }
-        if (uniqueItems.isEmpty()) return 0
-        dao.insertAll(uniqueItems)
-        DownloadWorker.enqueueQueueWorker(context)
-        return uniqueItems.size
+        if (insertedCount > 0) {
+            DownloadWorker.enqueueQueueWorker(context)
+        }
+        return insertedCount
     }
 
     suspend fun cancelOrRemove(item: DownloadEntity) {
         when (item.status) {
-            DownloadStatus.RUNNING -> {
-                DownloadWorker.markCancelRequested(item.id)
-                val updated = dao.markCanceledIfActive(item.id)
-                if (updated > 0) {
-                    YukiEngine.cancelProcess(DownloadWorker.processIdFor(item.id))
-                    DownloadWorker.workDirFor(context, item.id).deleteRecursively()
-                }
-            }
+            DownloadStatus.RUNNING,
             DownloadStatus.QUEUED -> {
                 DownloadWorker.markCancelRequested(item.id)
                 val updated = dao.markCanceledIfActive(item.id)
                 if (updated > 0) {
+                    YukiEngine.cancelProcess(DownloadWorker.processIdFor(item.id))
                     DownloadWorker.workDirFor(context, item.id).deleteRecursively()
                 }
             }
@@ -775,5 +808,9 @@ class DownloadQueueManager(private val context: Context) {
             return true
         }
         return false
+    }
+
+    companion object {
+        private val enqueueMutex = Mutex()
     }
 }

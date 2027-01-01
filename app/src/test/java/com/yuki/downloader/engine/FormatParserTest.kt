@@ -110,6 +110,20 @@ class FormatParserTest {
     }
 
     @Test
+    fun normalizePlaylistEntryUrl_rejectsMalformedYouTubeIds() {
+        assertNull(FormatParser.normalizePlaylistEntryUrl(null, "abc def", "Youtube"))
+        assertNull(FormatParser.normalizePlaylistEntryUrl(null, "../evil", "Youtube"))
+        assertNull(FormatParser.normalizePlaylistEntryUrl(null, "abc&list=PL123", "Youtube"))
+        assertNull(FormatParser.normalizePlaylistEntryUrl(null, "abc?foo=bar", "Youtube"))
+        assertNull(FormatParser.normalizePlaylistEntryUrl(null, "abc#frag", "Youtube"))
+        assertNull(FormatParser.normalizePlaylistEntryUrl(null, "   ", "Youtube"))
+        assertEquals(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            FormatParser.normalizePlaylistEntryUrl(null, "dQw4w9WgXcQ", "Youtube")
+        )
+    }
+
+    @Test
     fun parseSingleJson_prefersM4aAudioAndUsesTbrDurationFallback() {
         val json = """
             {

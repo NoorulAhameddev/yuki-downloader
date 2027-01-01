@@ -148,4 +148,54 @@ class YukiEngineArgsTest {
             workDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun buildDownloadArgs_escapesPercentInTitleWithoutCorruptingExtTemplate() {
+        val workDir = Files.createTempDirectory("yuki_args_pct").toFile()
+        try {
+            val sentinel = File(workDir, ".yuki_output_path_pct.txt")
+            val trickyItem = sampleItem(DownloadFormat.MP4, "best").copy(
+                title = "100% %(uploader)s mix"
+            )
+            val args = YukiEngine.buildDownloadArgs(
+                trickyItem,
+                YukiSettings(),
+                workDir,
+                sentinel
+            )
+            val outputTemplate = args.firstOrNull { it.first == "-o" }?.second
+            assertEquals(
+                File(workDir, "100%% %%(uploader)s mix.%(ext)s").absolutePath,
+                outputTemplate
+            )
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveOutputFile_rejectsFileOutsideWorkDir() {
+        val parentDir = Files.createTempDirectory("yuki_contain_parent").toFile()
+        try {
+            val workDir = File(parentDir, "work").apply { mkdirs() }
+            val siblingPrefixDir = File(parentDir, "work_other").apply { mkdirs() }
+            val insideFile = File(workDir, "inside.mp4").apply { writeBytes(ByteArray(32)) }
+            val outsideFile = File(siblingPrefixDir, "outside.mp4").apply { writeBytes(ByteArray(32)) }
+            val sentinel = File(workDir, ".yuki_output_path_contain.txt")
+
+            sentinel.writeText(insideFile.absolutePath)
+            val resolved = YukiEngine.resolveOutputFile(sentinel, DownloadFormat.MP4, workDir)
+            assertEquals(insideFile.canonicalPath, resolved.canonicalPath)
+
+            sentinel.writeText(outsideFile.absolutePath)
+            try {
+                YukiEngine.resolveOutputFile(sentinel, DownloadFormat.MP4, workDir)
+                fail("Expected IllegalStateException for output file outside workDir")
+            } catch (e: IllegalStateException) {
+                assertTrue(e.message.orEmpty().contains("outside the download directory"))
+            }
+        } finally {
+            parentDir.deleteRecursively()
+        }
+    }
 }

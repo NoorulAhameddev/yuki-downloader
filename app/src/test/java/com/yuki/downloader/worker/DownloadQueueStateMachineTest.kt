@@ -7,7 +7,10 @@ import com.yuki.downloader.data.DownloadStatus
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -480,5 +483,73 @@ class DownloadQueueStateMachineTest {
 
         assertEquals(1, store.markCanceledIfActive(id))
         assertFalse(store.existsActiveDuplicate(url, DownloadFormat.MP4, selector))
+    }
+
+    @Test
+    fun reconcileGuard_skipsResetWhenExecutionMutexHeldOrDraining() = runTest {
+        val store = FakeDownloadStore()
+        val runningId = store.insert(sampleEntity(url = "https://youtube.com/watch?v=active1"))
+        assertEquals(1, store.claimForRun(runningId, "Downloading..."))
+
+        val executionMutex = Mutex()
+        val drainCoordinator = QueueDrainCoordinator()
+
+        fun tryReconcile(): Boolean {
+            if (!executionMutex.tryLock()) return false
+            return try {
+                if (drainCoordinator.isDraining()) {
+                    false
+                } else {
+                    store.resetInterruptedRunning()
+                    true
+                }
+            } finally {
+                executionMutex.unlock()
+            }
+        }
+
+        // Case 1: Worker holds executionMutex -> reconcile must skip reset.
+        executionMutex.lock()
+        try {
+            assertFalse(tryReconcile())
+            assertEquals(DownloadStatus.RUNNING, store.getById(runningId)?.status)
+        } finally {
+            executionMutex.unlock()
+        }
+
+        // Case 2: Drain coordinator reports active drain -> reconcile must skip reset.
+        assertTrue(drainCoordinator.beginDrain())
+        assertFalse(tryReconcile())
+        assertEquals(DownloadStatus.RUNNING, store.getById(runningId)?.status)
+        drainCoordinator.endDrain()
+
+        // Case 3: Idle worker -> reconcile resets interrupted RUNNING row to QUEUED.
+        assertTrue(tryReconcile())
+        assertEquals(DownloadStatus.QUEUED, store.getById(runningId)?.status)
+    }
+
+    @Test
+    fun enqueueSerialization_concurrentCallsInsertOnlyOneDuplicate() = runTest {
+        val store = FakeDownloadStore()
+        val enqueueMutex = Mutex()
+        val url = "https://youtube.com/watch?v=concurrent1"
+        val selector = "bestvideo+bestaudio/best"
+
+        suspend fun enqueueSingleAtomic(): Boolean = enqueueMutex.withLock {
+            if (store.existsActiveDuplicate(url, DownloadFormat.MP4, selector)) {
+                return@withLock false
+            }
+            yield()
+            store.insert(sampleEntity(url = url, selector = selector))
+            true
+        }
+
+        val results = (1..8).map {
+            async(Dispatchers.Default) { enqueueSingleAtomic() }
+        }.awaitAll()
+
+        assertEquals(1, results.count { it })
+        assertEquals(7, results.count { !it })
+        assertEquals(1, store.activeIds().size)
     }
 }
