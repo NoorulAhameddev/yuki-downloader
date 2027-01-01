@@ -54,8 +54,12 @@ class FormatParserTest {
         assertEquals(22000000L, hd1080.estimatedBytes)
 
         assertEquals(3, media.mp3Options.size)
-        assertEquals(2000000L, media.mp3Options.first().estimatedBytes)
-        assertTrue(media.originalOptions.any { it.formatSelector == "bestvideo+bestaudio/best" })
+        assertEquals(5000000L, media.mp3Options[0].estimatedBytes) // 320 kbps * 125s
+        assertEquals(3000000L, media.mp3Options[1].estimatedBytes) // 192 kbps * 125s
+        assertEquals(2000000L, media.mp3Options[2].estimatedBytes) // 128 kbps * 125s
+        val origBest = media.originalOptions.firstOrNull { it.formatSelector == "bestvideo+bestaudio/best" }
+        assertNotNull(origBest)
+        assertEquals(22000000L, origBest?.estimatedBytes)
     }
 
     @Test
@@ -84,7 +88,65 @@ class FormatParserTest {
     }
 
     @Test
+    fun normalizePlaylistEntryUrl_handlesBareIdsRelativePathsAndNonYouTube() {
+        assertEquals(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            FormatParser.normalizePlaylistEntryUrl("dQw4w9WgXcQ", "dQw4w9WgXcQ", "YoutubeTab")
+        )
+        assertEquals(
+            "https://www.youtube.com/watch?v=abc123def45",
+            FormatParser.normalizePlaylistEntryUrl("/watch?v=abc123def45", null, "Youtube")
+        )
+        assertEquals(
+            "https://www.youtube.com/shorts/xyz789uvw12",
+            FormatParser.normalizePlaylistEntryUrl("/shorts/xyz789uvw12", null, "Youtube")
+        )
+        assertEquals(
+            "https://vimeo.com/123456",
+            FormatParser.normalizePlaylistEntryUrl("https://vimeo.com/123456", "123456", "Vimeo")
+        )
+        assertNull(FormatParser.normalizePlaylistEntryUrl("123456", "123456", "Vimeo"))
+        assertNull(FormatParser.normalizePlaylistEntryUrl(null, null, "Youtube"))
+    }
+
+    @Test
+    fun parseSingleJson_prefersM4aAudioAndUsesTbrDurationFallback() {
+        val json = """
+            {
+              "id": "tbr1",
+              "title": "TBR Fallback Demo",
+              "duration": 100,
+              "extractor_key": "Youtube",
+              "formats": [
+                {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "filesize": 9000000},
+                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 1600000},
+                {"format_id": "137", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080, "fps": 30, "tbr": 800.0}
+              ]
+            }
+        """.trimIndent()
+
+        val media = FormatParser.parseSingleJson(json, "https://www.youtube.com/watch?v=tbr1")
+        // Video: 800 kbps * 1000 / 8 * 100s = 10,000,000 bytes; m4a audio = 1,600,000 bytes (not 9MB opus)
+        assertEquals(11600000L, media.mp4Options.first().estimatedBytes)
+        // Original uses best video (10,000,000) + best audio (9,000,000)
+        assertEquals(19000000L, media.originalOptions.first().estimatedBytes)
+        // MP3 estimates strictly decrease by bitrate
+        val mp3Sizes = media.mp3Options.mapNotNull { it.estimatedBytes }
+        assertEquals(3, mp3Sizes.size)
+        assertTrue(mp3Sizes[0] > mp3Sizes[1] && mp3Sizes[1] > mp3Sizes[2])
+    }
+
+    @Test
     fun sanitizeFileName_replacesIllegalPathCharacters() {
         assertEquals("Hello_ World_ 2026", FormatParser.sanitizeFileName("Hello: World?   2026"))
+    }
+
+    @Test
+    fun sanitizeFileName_stripsTrailingDotsControlCharsAndEmptyStems() {
+        assertEquals("my_video", FormatParser.sanitizeFileName("my_video..."))
+        assertEquals("cleanname", FormatParser.sanitizeFileName("clean\u0000\u0007name\n"))
+        assertEquals("yuki_media", FormatParser.sanitizeFileName("..."))
+        assertEquals("yuki_media", FormatParser.sanitizeFileName("   "))
+        assertEquals("yuki_media", FormatParser.sanitizeFileName(""))
     }
 }

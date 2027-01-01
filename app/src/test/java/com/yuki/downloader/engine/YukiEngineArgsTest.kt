@@ -1,0 +1,151 @@
+package com.yuki.downloader.engine
+
+import com.yuki.downloader.data.DownloadEntity
+import com.yuki.downloader.data.DownloadFormat
+import com.yuki.downloader.data.YukiSettings
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class YukiEngineArgsTest {
+
+    private fun sampleItem(
+        format: DownloadFormat,
+        selector: String = "best",
+        audioBitrateKbps: Int? = null
+    ) = DownloadEntity(
+        id = 42L,
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title = "Sample Video",
+        uploader = "Author",
+        thumbnailUrl = null,
+        format = format,
+        qualityLabel = "test",
+        formatSelector = selector,
+        audioBitrateKbps = audioBitrateKbps
+    )
+
+    @Test
+    fun buildDownloadArgs_mp3UsesExplicitBitrateTargets() {
+        val workDir = Files.createTempDirectory("yuki_args_mp3").toFile()
+        try {
+            val sentinel = File(workDir, ".yuki_output_path_test.txt")
+            val settings = YukiSettings(embedMetadata = true, sponsorBlockEnabled = true)
+
+            for ((kbps, expected) in listOf(320 to "320K", 192 to "192K", 128 to "128K", null to "192K")) {
+                val args = YukiEngine.buildDownloadArgs(
+                    sampleItem(DownloadFormat.MP3, "bestaudio/best", kbps),
+                    settings,
+                    workDir,
+                    sentinel
+                )
+                assertTrue(args.contains("--audio-quality" to expected))
+                assertTrue(args.contains("--audio-format" to "mp3"))
+                assertTrue(args.contains("--embed-metadata" to null))
+                assertTrue(args.contains("--embed-thumbnail" to null))
+                assertTrue(args.contains("--sponsorblock-remove" to "sponsor,selfpromo"))
+                assertTrue(args.contains("--socket-timeout" to "30"))
+                assertTrue(args.contains("--print-to-file" to "after_move:filepath"))
+                assertTrue(args.contains(sentinel.absolutePath to null))
+            }
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun buildDownloadArgs_mp4IncludesRemuxAndThumbnailWhenEmbedMetadataEnabled() {
+        val workDir = Files.createTempDirectory("yuki_args_mp4").toFile()
+        try {
+            val sentinel = File(workDir, ".yuki_output_path_test.txt")
+            val withMeta = YukiEngine.buildDownloadArgs(
+                sampleItem(DownloadFormat.MP4, "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"),
+                YukiSettings(embedMetadata = true, sponsorBlockEnabled = false),
+                workDir,
+                sentinel
+            )
+            assertTrue(withMeta.contains("--merge-output-format" to "mp4"))
+            assertTrue(withMeta.contains("--remux-video" to "mp4"))
+            assertTrue(withMeta.contains("--embed-metadata" to null))
+            assertTrue(withMeta.contains("--embed-thumbnail" to null))
+            assertFalse(withMeta.any { it.first == "--sponsorblock-remove" })
+            assertTrue(withMeta.contains("--socket-timeout" to "30"))
+            assertTrue(withMeta.contains("--print-to-file" to "after_move:filepath"))
+
+            val withoutMeta = YukiEngine.buildDownloadArgs(
+                sampleItem(DownloadFormat.MP4, "best"),
+                YukiSettings(embedMetadata = false),
+                workDir,
+                sentinel
+            )
+            assertFalse(withoutMeta.any { it.first == "--embed-metadata" })
+            assertFalse(withoutMeta.any { it.first == "--embed-thumbnail" })
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun parseExtraArgs_handlesSingleQuotesDoubleQuotesAndEscapes() {
+        val parsed = YukiEngine.parseExtraArgs("""--sub-langs "en,es" --output 'my file.mp4' --note hello\ world --escaped "a\"b" """)
+        assertEquals(
+            listOf("--sub-langs", "en,es", "--output", "my file.mp4", "--note", "hello world", "--escaped", "a\"b"),
+            parsed
+        )
+        assertTrue(YukiEngine.parseExtraArgs("   ").isEmpty())
+    }
+
+    @Test
+    fun resolveOutputFile_prefersSentinelPathOverLargerDecoyFile() {
+        val workDir = Files.createTempDirectory("yuki_resolve").toFile()
+        try {
+            val decoy = File(workDir, "older_huge.mp4").apply { writeBytes(ByteArray(4096)) }
+            val actual = File(workDir, "final_output.mp4").apply { writeBytes(ByteArray(64)) }
+            val sentinel = File(workDir, ".yuki_output_path_1.txt").apply {
+                writeText("${decoy.absolutePath}\n${actual.absolutePath}\n\n")
+            }
+
+            val resolved = YukiEngine.resolveOutputFile(sentinel, DownloadFormat.MP4)
+            assertEquals(actual.canonicalPath, resolved.canonicalPath)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveOutputFile_rejectsWrongContainerExtensionForMp4AndMp3() {
+        val workDir = Files.createTempDirectory("yuki_ext_check").toFile()
+        try {
+            val webm = File(workDir, "video.webm").apply { writeBytes(ByteArray(128)) }
+            val sentinel = File(workDir, ".yuki_output_path_2.txt").apply {
+                writeText(webm.absolutePath)
+            }
+
+            try {
+                YukiEngine.resolveOutputFile(sentinel, DownloadFormat.MP4)
+                fail("Expected IllegalStateException for .webm output when MP4 was requested")
+            } catch (e: IllegalStateException) {
+                assertTrue(e.message.orEmpty().contains(".webm"))
+                assertTrue(e.message.orEmpty().contains(".mp4"))
+            }
+
+            try {
+                YukiEngine.resolveOutputFile(sentinel, DownloadFormat.MP3)
+                fail("Expected IllegalStateException for .webm output when MP3 was requested")
+            } catch (e: IllegalStateException) {
+                assertTrue(e.message.orEmpty().contains(".webm"))
+                assertTrue(e.message.orEmpty().contains(".mp3"))
+            }
+
+            // Original format accepts any existing container.
+            val original = YukiEngine.resolveOutputFile(sentinel, DownloadFormat.ORIGINAL)
+            assertEquals(webm.canonicalPath, original.canonicalPath)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+}

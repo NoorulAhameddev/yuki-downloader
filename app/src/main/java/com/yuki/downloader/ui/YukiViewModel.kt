@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface ProbeUiState {
     data object Idle : ProbeUiState
@@ -39,7 +41,7 @@ enum class PlaylistMode {
 class YukiViewModel(application: Application) : AndroidViewModel(application) {
     private val dao = YukiDatabase.getInstance(application).downloadDao()
     private val queueManager = DownloadQueueManager(application)
-    private val settingsStore = YukiSettingsStore(application)
+    private val settingsStore = YukiSettingsStore.getInstance(application)
 
     val settings: StateFlow<YukiSettings> = settingsStore.settings
 
@@ -48,6 +50,8 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
 
     val pendingCount: StateFlow<Int> = dao.observePendingCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val isEngineBusy: StateFlow<Boolean> = YukiEngine.isBusy
 
     private val _urlInput = MutableStateFlow("")
     val urlInput: StateFlow<String> = _urlInput.asStateFlow()
@@ -79,6 +83,9 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
+    private val probeCounter = AtomicLong(0L)
+    private val isEnqueuing = AtomicBoolean(false)
+    private var activeProbeProcessId: String? = null
     private var probeJob: Job? = null
 
     init {
@@ -116,10 +123,13 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
         _urlInput.value = extracted
         cancelProbe()
 
+        val processId = "yuki_probe_${probeCounter.incrementAndGet()}"
+        activeProbeProcessId = processId
+
         probeJob = viewModelScope.launch {
             _probeState.value = ProbeUiState.Loading(extracted)
             try {
-                val media = YukiEngine.probeUrl(getApplication(), extracted, PROBE_PROCESS_ID)
+                val media = YukiEngine.probeUrl(getApplication(), extracted, processId)
                 val defaultFmt = settings.value.defaultFormat
                 _selectedFormat.value = defaultFmt
                 _selectedQualityId.value = defaultOptionFor(media, defaultFmt)?.id
@@ -133,14 +143,22 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
                     message = t.message?.take(260) ?: "Could not inspect this URL",
                     url = extracted
                 )
+            } finally {
+                if (activeProbeProcessId == processId) {
+                    activeProbeProcessId = null
+                }
             }
         }
     }
 
     fun cancelProbe() {
+        val previousProcessId = activeProbeProcessId
+        activeProbeProcessId = null
         probeJob?.cancel()
         probeJob = null
-        YukiEngine.cancelProcess(PROBE_PROCESS_ID)
+        if (previousProcessId != null) {
+            YukiEngine.cancelProcess(previousProcessId)
+        }
         if (_probeState.value is ProbeUiState.Loading) {
             _probeState.value = ProbeUiState.Idle
         }
@@ -180,11 +198,14 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun enqueueSelectedDownload() {
         val ready = _probeState.value as? ProbeUiState.Ready ?: return
+        if (!isEnqueuing.compareAndSet(false, true)) return
+
         val media = ready.media
         val format = _selectedFormat.value
         val options = optionsFor(media, format)
         val chosen = options.firstOrNull { it.id == _selectedQualityId.value } ?: options.firstOrNull()
         if (chosen == null) {
+            isEnqueuing.set(false)
             _events.tryEmit("No playable format found")
             return
         }
@@ -192,43 +213,58 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
         val bitrate = if (format == DownloadFormat.MP3) parseBitrate(chosen.label) else null
 
         viewModelScope.launch {
-            if (!media.isPlaylist) {
-                queueManager.enqueueSingle(
-                    url = media.sourceUrl,
-                    title = media.title,
-                    uploader = media.uploader,
-                    thumbnailUrl = media.thumbnailUrl,
-                    format = format,
-                    qualityLabel = chosen.label,
-                    formatSelector = chosen.formatSelector,
-                    audioBitrateKbps = bitrate
-                )
-                _events.emit("Queued: ${media.title}")
-            } else {
-                val entries = if (_playlistMode.value == PlaylistMode.ALL) {
-                    media.playlistEntries
-                } else {
-                    val picked = _selectedEntryIds.value
-                    media.playlistEntries.filter { it.id in picked }
-                }
-                if (entries.isEmpty()) {
-                    _events.emit("Select at least one video from the playlist")
-                    return@launch
-                }
-                val batch = entries.map { entry ->
-                    DownloadEntity(
-                        url = entry.url,
-                        title = entry.title,
-                        uploader = entry.uploader ?: media.uploader,
-                        thumbnailUrl = entry.thumbnailUrl ?: media.thumbnailUrl,
+            try {
+                if (!media.isPlaylist) {
+                    val added = queueManager.enqueueSingle(
+                        url = media.sourceUrl,
+                        title = media.title,
+                        uploader = media.uploader,
+                        thumbnailUrl = media.thumbnailUrl,
                         format = format,
                         qualityLabel = chosen.label,
                         formatSelector = chosen.formatSelector,
                         audioBitrateKbps = bitrate
                     )
+                    if (added) {
+                        _events.emit("Queued: ${media.title}")
+                    } else {
+                        _events.emit("Already in queue: ${media.title}")
+                    }
+                } else {
+                    val entries = if (_playlistMode.value == PlaylistMode.ALL) {
+                        media.playlistEntries
+                    } else {
+                        val picked = _selectedEntryIds.value
+                        media.playlistEntries.filter { it.id in picked }
+                    }
+                    if (entries.isEmpty()) {
+                        _events.emit("Select at least one video from the playlist")
+                        return@launch
+                    }
+                    val batch = entries.map { entry ->
+                        DownloadEntity(
+                            url = entry.url,
+                            title = entry.title,
+                            uploader = entry.uploader ?: media.uploader,
+                            thumbnailUrl = entry.thumbnailUrl ?: media.thumbnailUrl,
+                            format = format,
+                            qualityLabel = chosen.label,
+                            formatSelector = chosen.formatSelector,
+                            audioBitrateKbps = bitrate
+                        )
+                    }
+                    val addedCount = queueManager.enqueueBatch(batch)
+                    when {
+                        addedCount == 0 -> _events.emit("Selected videos are already in queue")
+                        addedCount < batch.size -> {
+                            val skipped = batch.size - addedCount
+                            _events.emit("Queued $addedCount videos ($skipped duplicate skipped)")
+                        }
+                        else -> _events.emit("Queued $addedCount videos (${chosen.label})")
+                    }
                 }
-                queueManager.enqueueBatch(batch)
-                _events.emit("Queued ${batch.size} videos (${chosen.label})")
+            } finally {
+                isEnqueuing.set(false)
             }
         }
     }
@@ -258,6 +294,10 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateYtDlpNow() {
         if (_isUpdatingEngine.value) return
+        if (!YukiEngine.canUpdateNow()) {
+            _events.tryEmit("Wait for active download/probe to finish")
+            return
+        }
         viewModelScope.launch {
             _isUpdatingEngine.value = true
             try {
@@ -293,8 +333,4 @@ class YukiViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun parseBitrate(label: String): Int? =
         Regex("""(\d+)\s*kbps""", RegexOption.IGNORE_CASE).find(label)?.groupValues?.getOrNull(1)?.toIntOrNull()
-
-    companion object {
-        private const val PROBE_PROCESS_ID = "yuki_probe_active"
-    }
 }

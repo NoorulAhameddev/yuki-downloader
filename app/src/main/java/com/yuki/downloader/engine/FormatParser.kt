@@ -19,9 +19,38 @@ object FormatParser {
     private val json = Json { ignoreUnknownKeys = true }
     private val urlRegex = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
 
+    private val youtubeIdRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
+    private val controlCharRegex = Regex("""[\u0000-\u001F\u007F]""")
+
     fun extractFirstUrl(rawText: String?): String? {
         if (rawText.isNullOrBlank()) return null
         return urlRegex.find(rawText.trim())?.value?.trimEnd('.', ',', ')', ']')
+    }
+
+    fun normalizePlaylistEntryUrl(rawUrl: String?, id: String?, extractor: String?): String? {
+        val isYouTube = extractor?.contains("youtube", ignoreCase = true) == true
+        val trimmedUrl = rawUrl?.trim()?.takeIf { it.isNotBlank() }
+        val trimmedId = id?.trim()?.takeIf { it.isNotBlank() }
+
+        if (trimmedUrl != null) {
+            if (trimmedUrl.startsWith("http://", ignoreCase = true) ||
+                trimmedUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                return trimmedUrl
+            }
+            if (isYouTube && (trimmedUrl.startsWith("/watch?") || trimmedUrl.startsWith("/shorts/"))) {
+                return "https://www.youtube.com$trimmedUrl"
+            }
+            if (isYouTube && youtubeIdRegex.matches(trimmedUrl)) {
+                return "https://www.youtube.com/watch?v=$trimmedUrl"
+            }
+        }
+
+        if (isYouTube && trimmedId != null) {
+            return "https://www.youtube.com/watch?v=$trimmedId"
+        }
+
+        return null
     }
 
     fun parseSingleJson(rawJson: String, fallbackUrl: String): ProbedMedia {
@@ -39,13 +68,8 @@ object FormatParser {
         if (isPlaylist) {
             val entries = entriesArray?.mapIndexedNotNull { idx, elem ->
                 val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
-                val entryUrl = obj.str("webpage_url")
-                    ?: obj.str("url")
-                    ?: obj.str("id")?.let { id ->
-                        if (extractor?.contains("youtube", ignoreCase = true) == true) {
-                            "https://www.youtube.com/watch?v=$id"
-                        } else null
-                    }
+                val entryUrl = normalizePlaylistEntryUrl(obj.str("webpage_url"), null, extractor)
+                    ?: normalizePlaylistEntryUrl(obj.str("url"), obj.str("id"), extractor)
                     ?: return@mapIndexedNotNull null
                 val entryId = obj.str("id") ?: "entry_$idx"
                 PlaylistEntry(
@@ -85,21 +109,25 @@ object FormatParser {
             durationSeconds = duration,
             thumbnailUrl = thumbnail,
             extractorName = extractor,
-            mp4Options = buildMp4Options(formats),
-            mp3Options = defaultMp3Options(formats),
-            originalOptions = buildOriginalOptions(formats),
+            mp4Options = buildMp4Options(formats, duration),
+            mp3Options = defaultMp3Options(formats, duration),
+            originalOptions = buildOriginalOptions(formats, duration),
             playlistEntries = emptyList()
         )
     }
 
-    fun buildMp4Options(formats: List<JsonObject>): List<QualityOption> {
-        val bestAudioBytes = formats
-            .filter { f ->
-                val vcodec = f.str("vcodec")
-                val acodec = f.str("acodec")
-                (vcodec == null || vcodec == "none") && acodec != null && acodec != "none"
-            }
-            .maxOfOrNull { it.approxBytes() ?: 0L }
+    fun buildMp4Options(formats: List<JsonObject>, durationSeconds: Long? = null): List<QualityOption> {
+        val audioStreams = formats.filter { f ->
+            val vcodec = f.str("vcodec")
+            val acodec = f.str("acodec")
+            (vcodec == null || vcodec == "none") && acodec != null && acodec != "none"
+        }
+        val bestM4aAudioBytes = audioStreams
+            .filter { it.str("ext").equals("m4a", ignoreCase = true) }
+            .maxOfOrNull { it.approxBytes(durationSeconds) ?: 0L }
+            ?.takeIf { it > 0L }
+        val bestAudioBytes = bestM4aAudioBytes ?: audioStreams
+            .maxOfOrNull { it.approxBytes(durationSeconds) ?: 0L }
             ?.takeIf { it > 0L }
 
         val videoStreams = formats.filter { f ->
@@ -129,7 +157,7 @@ object FormatParser {
                 .firstOrNull()
 
             val fps = bestAtHeight?.int("fps")?.takeIf { it > 30 }
-            val vSize = bestAtHeight?.approxBytes()
+            val vSize = bestAtHeight?.approxBytes(durationSeconds)
             val hasMuxedAudio = bestAtHeight?.str("acodec").let { it != null && it != "none" }
             val estSize = when {
                 vSize == null -> null
@@ -164,13 +192,44 @@ object FormatParser {
         return options
     }
 
-    fun buildOriginalOptions(formats: List<JsonObject>): List<QualityOption> {
+    fun buildOriginalOptions(formats: List<JsonObject>, durationSeconds: Long? = null): List<QualityOption> {
+        val bestVideo = formats
+            .filter { f ->
+                val v = f.str("vcodec")
+                v != null && v != "none"
+            }
+            .sortedWith(
+                compareByDescending<JsonObject> { it.int("height") ?: 0 }
+                    .thenByDescending { it.int("fps") ?: 0 }
+                    .thenByDescending { it.double("tbr") ?: 0.0 }
+            )
+            .firstOrNull()
+
+        val bestAudioBytes = formats
+            .filter { f ->
+                val v = f.str("vcodec")
+                val a = f.str("acodec")
+                (v == null || v == "none") && a != null && a != "none"
+            }
+            .maxOfOrNull { it.approxBytes(durationSeconds) ?: 0L }
+            ?.takeIf { it > 0L }
+
+        val bestVideoBytes = bestVideo?.approxBytes(durationSeconds)
+        val bestVideoHasMuxedAudio = bestVideo?.str("acodec").let { it != null && it != "none" }
+        val origBestEstimate = when {
+            bestVideoBytes == null -> null
+            bestVideoHasMuxedAudio -> bestVideoBytes
+            bestAudioBytes != null -> bestVideoBytes + bestAudioBytes
+            else -> bestVideoBytes
+        }
+
         val options = mutableListOf(
             QualityOption(
                 id = "orig_best",
                 label = "Best Original",
-                detail = "Highest video + audio without re-encoding",
-                formatSelector = "bestvideo+bestaudio/best"
+                detail = "Highest video + audio (SponsorBlock may re-encode)",
+                formatSelector = "bestvideo+bestaudio/best",
+                estimatedBytes = origBestEstimate
             )
         )
 
@@ -193,7 +252,7 @@ object FormatParser {
                 label = label,
                 detail = "Direct stream ($fid)",
                 formatSelector = fid,
-                estimatedBytes = f.approxBytes(),
+                estimatedBytes = f.approxBytes(durationSeconds),
                 height = height
             )
         }
@@ -207,20 +266,30 @@ object FormatParser {
         QualityOption("mp4_480", "480p", "SD MP4", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best", height = 480)
     )
 
-    fun defaultMp3Options(formats: List<JsonObject> = emptyList()): List<QualityOption> {
-        val bestAudioSize = formats
+    fun defaultMp3Options(
+        formats: List<JsonObject> = emptyList(),
+        durationSeconds: Long? = null
+    ): List<QualityOption> {
+        val fallbackAudioSize = formats
             .filter { f ->
                 val v = f.str("vcodec")
                 val a = f.str("acodec")
                 (v == null || v == "none") && a != null && a != "none"
             }
-            .maxOfOrNull { it.approxBytes() ?: 0L }
+            .maxOfOrNull { it.approxBytes(durationSeconds) ?: 0L }
             ?.takeIf { it > 0L }
 
+        fun estimateMp3Bytes(bitrateKbps: Int): Long? =
+            if (durationSeconds != null && durationSeconds > 0L) {
+                (bitrateKbps * 1000L / 8L) * durationSeconds
+            } else {
+                fallbackAudioSize
+            }
+
         return listOf(
-            QualityOption("mp3_320", "320 kbps", "High Quality MP3", "bestaudio/best", estimatedBytes = bestAudioSize),
-            QualityOption("mp3_192", "192 kbps", "Balanced MP3", "bestaudio/best", estimatedBytes = bestAudioSize),
-            QualityOption("mp3_128", "128 kbps", "Compact MP3", "bestaudio/best", estimatedBytes = bestAudioSize)
+            QualityOption("mp3_320", "320 kbps", "High Quality MP3", "bestaudio/best", estimatedBytes = estimateMp3Bytes(320)),
+            QualityOption("mp3_192", "192 kbps", "Balanced MP3", "bestaudio/best", estimatedBytes = estimateMp3Bytes(192)),
+            QualityOption("mp3_128", "128 kbps", "Compact MP3", "bestaudio/best", estimatedBytes = estimateMp3Bytes(128))
         )
     }
 
@@ -231,10 +300,15 @@ object FormatParser {
 
     fun sanitizeFileName(raw: String, maxLen: Int = 80): String {
         val cleaned = raw
+            .replace(controlCharRegex, "")
             .replace(Regex("""[\\/:*?"<>|]"""), "_")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        return if (cleaned.isBlank()) "yuki_media" else cleaned.take(maxLen).trim()
+            .trimEnd('.')
+            .trim()
+        val truncated = cleaned.take(maxLen).trim().trimEnd('.')
+        val stemCheck = truncated.trimStart('.').trim()
+        return if (truncated.isBlank() || stemCheck.isBlank()) "yuki_media" else truncated
     }
 
     fun formatBytes(bytes: Long?): String? {
@@ -280,6 +354,15 @@ object FormatParser {
     private fun JsonObject.double(key: String): Double? =
         (this[key] as? JsonElement)?.jsonPrimitive?.doubleOrNull
 
-    private fun JsonObject.approxBytes(): Long? =
-        long("filesize") ?: long("filesize_approx")
+    private fun JsonObject.approxBytes(durationSeconds: Long? = null): Long? {
+        long("filesize")?.takeIf { it > 0L }?.let { return it }
+        long("filesize_approx")?.takeIf { it > 0L }?.let { return it }
+        if (durationSeconds != null && durationSeconds > 0L) {
+            val tbr = double("tbr")
+            if (tbr != null && tbr > 0.0) {
+                return (tbr * 1000.0 / 8.0 * durationSeconds).toLong().takeIf { it > 0L }
+            }
+        }
+        return null
+    }
 }

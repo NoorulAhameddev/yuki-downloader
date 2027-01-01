@@ -27,12 +27,15 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.yuki.downloader.data.DownloadFormat
 import com.yuki.downloader.data.YukiSettings
+import com.yuki.downloader.engine.YukiEngine
 import com.yuki.downloader.ui.theme.YukiColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -43,8 +46,12 @@ fun SettingsSheet(
     isUpdating: Boolean,
     onUpdateSettings: ((YukiSettings) -> YukiSettings) -> Unit,
     onUpdateYtDlp: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    isEngineBusy: Boolean = false
 ) {
+    val engineBusyState by YukiEngine.isBusy.collectAsState()
+    val waitForActiveOperation = (isEngineBusy || engineBusyState) && !isUpdating
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = YukiColors.Surface1,
@@ -99,7 +106,7 @@ fun SettingsSheet(
 
             SettingToggleRow(
                 title = "SponsorBlock Removal",
-                subtitle = "Automatically strip sponsor & self-promo segments",
+                subtitle = "Strip sponsor & self-promo segments (may re-encode Original)",
                 checked = settings.sponsorBlockEnabled,
                 onCheckedChange = { v -> onUpdateSettings { it.copy(sponsorBlockEnabled = v) } }
             )
@@ -126,10 +133,17 @@ fun SettingsSheet(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("yt-dlp Engine", style = MaterialTheme.typography.titleMedium)
                         Text("Current: $ytDlpVersion", style = MaterialTheme.typography.labelSmall)
+                        if (waitForActiveOperation) {
+                            Text(
+                                text = "Wait for active download/probe to finish",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = YukiColors.Warning
+                            )
+                        }
                     }
                     Button(
                         onClick = onUpdateYtDlp,
-                        enabled = !isUpdating,
+                        enabled = !isUpdating && !waitForActiveOperation,
                         shape = RoundedCornerShape(9.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = YukiColors.IceMuted,
