@@ -8,6 +8,7 @@ import com.yuki.downloader.data.DownloadEntity
 import com.yuki.downloader.data.DownloadFormat
 import com.yuki.downloader.data.ProbedMedia
 import com.yuki.downloader.data.YukiSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -82,9 +83,13 @@ object YukiEngine {
         settings: YukiSettings,
         workDir: File,
         processId: String,
+        shouldCancel: () -> Boolean = { false },
         onProgress: (progress: Float, etaSeconds: Long, line: String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         ensureInitialized(context)
+        if (shouldCancel()) {
+            throw CancellationException("Download canceled before engine execution")
+        }
         workDir.mkdirs()
 
         val safeTitle = FormatParser.sanitizeFileName(item.title)
@@ -135,6 +140,10 @@ object YukiEngine {
             parseExtraArgs(settings.customArgs).forEach { token ->
                 addOption(token)
             }
+        }
+
+        if (shouldCancel()) {
+            throw CancellationException("Download canceled before engine execution")
         }
 
         YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->

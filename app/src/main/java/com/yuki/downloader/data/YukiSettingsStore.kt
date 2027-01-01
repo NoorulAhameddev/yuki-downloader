@@ -1,15 +1,25 @@
 package com.yuki.downloader.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 class YukiSettingsStore(context: Context) {
-    private val prefs = context.getSharedPreferences("yuki_settings", Context.MODE_PRIVATE)
+    private val prefs = context.applicationContext
+        .getSharedPreferences("yuki_settings", Context.MODE_PRIVATE)
 
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<YukiSettings> = _settings.asStateFlow()
+
+    private val changeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        _settings.value = load()
+    }
+
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(changeListener)
+    }
 
     private fun load(): YukiSettings {
         val formatName = prefs.getString(KEY_DEFAULT_FORMAT, DownloadFormat.MP4.name)
@@ -42,5 +52,14 @@ class YukiSettingsStore(context: Context) {
         private const val KEY_EMBED_METADATA = "embed_metadata"
         private const val KEY_CUSTOM_ARGS = "custom_args"
         private const val KEY_YTDLP_NIGHTLY = "ytdlp_nightly"
+
+        @Volatile
+        private var instance: YukiSettingsStore? = null
+
+        fun getInstance(context: Context): YukiSettingsStore {
+            return instance ?: synchronized(this) {
+                instance ?: YukiSettingsStore(context.applicationContext).also { instance = it }
+            }
+        }
     }
 }

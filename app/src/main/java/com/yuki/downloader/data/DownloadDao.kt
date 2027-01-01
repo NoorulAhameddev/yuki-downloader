@@ -20,23 +20,61 @@ interface DownloadDao {
     @Query("SELECT COUNT(*) FROM downloads WHERE status IN ('QUEUED', 'RUNNING')")
     fun observePendingCount(): Flow<Int>
 
+    @Query("SELECT COUNT(*) FROM downloads WHERE status IN ('QUEUED', 'RUNNING')")
+    suspend fun countPending(): Int
+
+    @Query("SELECT id FROM downloads WHERE status IN ('QUEUED', 'RUNNING')")
+    suspend fun getActiveIds(): List<Long>
+
+    @Query("SELECT id FROM downloads")
+    suspend fun getAllIds(): List<Long>
+
+    @Query(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM downloads
+            WHERE url = :url
+              AND format = :format
+              AND formatSelector = :formatSelector
+              AND status IN ('QUEUED', 'RUNNING')
+        )
+        """
+    )
+    suspend fun existsActiveDuplicate(
+        url: String,
+        format: DownloadFormat,
+        formatSelector: String
+    ): Boolean
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(items: List<DownloadEntity>): List<Long>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(item: DownloadEntity): Long
 
-    @Query("UPDATE downloads SET status = :status, statusLine = :statusLine WHERE id = :id")
-    suspend fun updateStatus(id: Long, status: DownloadStatus, statusLine: String)
+    @Query("UPDATE downloads SET status = 'RUNNING', statusLine = :statusLine WHERE id = :id AND status = 'QUEUED'")
+    suspend fun claimForRun(id: Long, statusLine: String): Int
 
-    @Query("UPDATE downloads SET progress = :progress, etaSeconds = :etaSeconds, statusLine = :statusLine, logTail = :logTail WHERE id = :id")
-    suspend fun updateProgress(
+    @Query("UPDATE downloads SET status = :status, statusLine = :statusLine WHERE id = :id AND status IN ('QUEUED', 'RUNNING')")
+    suspend fun updateStatusIfActive(id: Long, status: DownloadStatus, statusLine: String): Int
+
+    @Query(
+        """
+        UPDATE downloads
+        SET progress = :progress,
+            etaSeconds = :etaSeconds,
+            statusLine = :statusLine,
+            logTail = :logTail
+        WHERE id = :id AND status = 'RUNNING'
+        """
+    )
+    suspend fun updateProgressIfRunning(
         id: Long,
         progress: Float,
         etaSeconds: Long,
         statusLine: String,
         logTail: String
-    )
+    ): Int
 
     @Query(
         """
@@ -51,29 +89,61 @@ interface DownloadDao {
             fileSizeBytes = :fileSizeBytes,
             completedAt = :completedAt,
             errorMessage = NULL
-        WHERE id = :id
+        WHERE id = :id AND status = 'RUNNING'
         """
     )
-    suspend fun markCompleted(
+    suspend fun markCompletedIfRunning(
         id: Long,
         outputUri: String,
         displayPath: String,
         mimeType: String,
         fileSizeBytes: Long,
         completedAt: Long = System.currentTimeMillis()
+    ): Int
+
+    @Query(
+        """
+        UPDATE downloads
+        SET status = 'FAILED',
+            statusLine = 'Failed',
+            errorMessage = :error,
+            logTail = :logTail
+        WHERE id = :id AND status = 'RUNNING'
+        """
     )
+    suspend fun markFailedIfRunning(id: Long, error: String, logTail: String): Int
 
-    @Query("UPDATE downloads SET status = 'FAILED', statusLine = 'Failed', errorMessage = :error, logTail = :logTail WHERE id = :id")
-    suspend fun markFailed(id: Long, error: String, logTail: String)
+    @Query(
+        """
+        UPDATE downloads
+        SET status = 'CANCELED',
+            statusLine = 'Canceled'
+        WHERE id = :id AND status IN ('QUEUED', 'RUNNING')
+        """
+    )
+    suspend fun markCanceledIfActive(id: Long): Int
 
-    @Query("UPDATE downloads SET status = 'CANCELED', statusLine = 'Canceled' WHERE id = :id")
-    suspend fun markCanceled(id: Long)
-
-    @Query("UPDATE downloads SET status = 'QUEUED', progress = 0.0, etaSeconds = -1, statusLine = 'Queued', errorMessage = NULL WHERE id = :id")
-    suspend fun requeue(id: Long)
+    @Query(
+        """
+        UPDATE downloads
+        SET status = 'QUEUED',
+            progress = 0.0,
+            etaSeconds = -1,
+            statusLine = 'Queued',
+            errorMessage = NULL,
+            outputUri = NULL,
+            displayPath = NULL,
+            mimeType = NULL,
+            fileSizeBytes = NULL,
+            completedAt = NULL,
+            logTail = ''
+        WHERE id = :id AND status IN ('FAILED', 'CANCELED')
+        """
+    )
+    suspend fun requeueIfRetryable(id: Long): Int
 
     @Query("UPDATE downloads SET status = 'QUEUED', statusLine = 'Resuming after restart' WHERE status = 'RUNNING'")
-    suspend fun resetInterruptedRunning()
+    suspend fun resetInterruptedRunning(): Int
 
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun deleteById(id: Long)
