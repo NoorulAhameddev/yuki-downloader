@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
@@ -51,6 +52,7 @@ object MediaStoreExporter {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun exportWithMediaStore(
         resolver: ContentResolver,
         sourceFile: File,
@@ -167,6 +169,7 @@ object MediaStoreExporter {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
         return runCatching {
             resolver.query(
