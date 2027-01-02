@@ -1,17 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     Backup policy for Android 11 and lower (API <= 30).
-    Uses an explicit allowlist:
-    - Includes user preferences (yuki_settings.xml).
-    - Includes download history database (yuki_downloader.db). Persisted content:// outputUri
-      entries are validated at runtime via MediaStoreExporter.isUriAccessible() before open/share
-      so restored installs gracefully report inaccessible files.
-    - Excludes filesDir (temporary work/ downloads and extracted youtubedl-android / FFmpeg
-      binaries), cache, and no_backup by omission.
+    Excludes settings, queue/history database, work files, cache, and extracted binaries so
+    custom yt-dlp options or queued URLs are never uploaded to cloud backups.
 -->
 <full-backup-content>
-    <include domain="sharedpref" path="yuki_settings.xml" />
-    <include domain="database" path="yuki_downloader.db" />
-    <include domain="database" path="yuki_downloader.db-wal" />
-    <include domain="database" path="yuki_downloader.db-shm" />
+    <exclude domain="sharedpref" path="yuki_settings.xml" />
+    <exclude domain="database" path="yuki_downloader.db" />
+    <exclude domain="database" path="yuki_downloader.db-wal" />
+    <exclude domain="database" path="yuki_downloader.db-shm" />
 </full-backup-content>

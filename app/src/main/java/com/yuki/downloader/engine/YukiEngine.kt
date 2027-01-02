@@ -280,11 +280,53 @@ object YukiEngine {
             }
         }
 
-        parseExtraArgs(settings.customArgs).forEach { token ->
+        val safeExtraArgs = sanitizeExtraArgs(parseExtraArgs(settings.customArgs))
+        safeExtraArgs.forEach { token ->
             args += token to null
         }
 
         return args
+    }
+
+    internal val DENYLISTED_EXTRA_FLAGS = setOf(
+        "--exec",
+        "--exec-before-download",
+        "--config-location",
+        "--config-locations",
+        "--batch-file",
+        "-a",
+        "--output",
+        "-o",
+        "--paths",
+        "-P",
+        "--print-to-file",
+        "--plugin-dirs",
+        "--cache-dir",
+        "--cookies",
+        "--cookies-from-browser",
+        "--load-info-json",
+        "--use-postprocessor",
+        "--postprocessor-args",
+        "--ppa",
+        "--ffmpeg-location",
+        "--downloader",
+        "--external-downloader",
+        "--downloader-args",
+        "--external-downloader-args",
+        "--netrc-cmd"
+    )
+
+    internal fun sanitizeExtraArgs(tokens: List<String>): List<String> {
+        for (token in tokens) {
+            val flagName = token.substringBefore('=')
+            val lower = flagName.lowercase()
+            if (lower in DENYLISTED_EXTRA_FLAGS) {
+                throw IllegalArgumentException(
+                    "Blocked unsafe custom yt-dlp option: $flagName"
+                )
+            }
+        }
+        return tokens
     }
 
     fun resolveOutputFile(

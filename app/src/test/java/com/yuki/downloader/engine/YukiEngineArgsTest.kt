@@ -100,6 +100,51 @@ class YukiEngineArgsTest {
     }
 
     @Test
+    fun buildDownloadArgs_rejectsDangerousCustomYtDlpFlags() {
+        val workDir = Files.createTempDirectory("yuki_args_deny").toFile()
+        try {
+            val sentinel = File(workDir, ".yuki_output_path_deny.txt")
+            val blockedSamples = listOf(
+                "--exec whoami",
+                "--exec=id",
+                "--config-location /tmp/evil.conf",
+                "--batch-file /tmp/urls.txt",
+                "-a /tmp/urls.txt",
+                "--output /tmp/escape.mp4",
+                "-o /tmp/escape.mp4",
+                "--cookies-from-browser chrome",
+                "--netrc-cmd cat"
+            )
+            for (raw in blockedSamples) {
+                try {
+                    YukiEngine.buildDownloadArgs(
+                        sampleItem(DownloadFormat.MP4, "best"),
+                        YukiSettings(customArgs = raw),
+                        workDir,
+                        sentinel
+                    )
+                    fail("Expected IllegalArgumentException for dangerous custom arg: $raw")
+                } catch (e: IllegalArgumentException) {
+                    assertTrue(e.message.orEmpty().contains("Blocked unsafe custom yt-dlp option"))
+                }
+            }
+
+            // Safe options remain permitted
+            val safe = YukiEngine.buildDownloadArgs(
+                sampleItem(DownloadFormat.MP4, "best"),
+                YukiSettings(customArgs = "--sub-langs en,es --write-subs"),
+                workDir,
+                sentinel
+            )
+            assertTrue(safe.contains("--sub-langs" to null))
+            assertTrue(safe.contains("en,es" to null))
+            assertTrue(safe.contains("--write-subs" to null))
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun resolveOutputFile_prefersSentinelPathOverLargerDecoyFile() {
         val workDir = Files.createTempDirectory("yuki_resolve").toFile()
         try {
